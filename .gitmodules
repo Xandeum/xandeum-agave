@@ -1,0 +1,3 @@
+[submodule "xandeum-protos/xandeum-protos"]
+    path = xandeum-protos/xandeum-protos
+    url = https://github.com/Xandeum/xandeum-protos.git

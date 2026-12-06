@@ -126,6 +126,7 @@ members = [
     "wake-channel",
     "watchtower",
     "worker-pool",
+    "xandeum-protos",
     "xdp",
     "xdp-ebpf",
 ]
@@ -341,6 +342,7 @@ pretty-hex = "0.4.2"
 pretty_assertions = "1.4.1"
 proptest = "1.11"
 prost = "0.14.4"
+prost-build = "0.14.4"
 prost-types = "0.14.4"
 protobuf-src = "1.1.0"
 protosol = "=17.0.0"
@@ -599,6 +601,7 @@ winapi = "0.3.8"
 wincode = { version = "0.6.3", features = ["derive"] }
 winreg = "0.55"
 xxhash-rust = "0.8.5"
+zmq = "0.10.0"
 zstd = "0.14.3"
 
 [profile.dev]

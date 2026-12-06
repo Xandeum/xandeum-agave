@@ -58,7 +58,8 @@ pub const DEFAULT_MIN_MAX_BLOCKSTORE_SHREDS: u64 = 100_000_000;
 // is retained for now while the code undergoes deprecation and removal
 pub const LEGACY_DEFAULT_MAX_LEDGER_SHREDS: u64 = 200_000_000;
 // Similar to above, retain a legacy constant for now
-pub const LEGACY_DEFAULT_MIN_MAX_LEDGER_SHREDS: u64 = 50_000_000;
+// Xandeum devnet keeps the pre-4.x floor so smaller ledgers are still accepted.
+pub const LEGACY_DEFAULT_MIN_MAX_LEDGER_SHREDS: u64 = 25_000_000;
 
 // Perform blockstore cleanup at this interval to limit the overhead of cleanup
 // Cleanup will be considered after the latest root has advanced by this value

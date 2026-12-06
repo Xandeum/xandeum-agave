@@ -8,6 +8,7 @@ use {
         rpc::{rpc_accounts::*, rpc_accounts_scan::*, rpc_bank::*, rpc_full::*, rpc_minimal::*, *},
         rpc_cache::{LargestAccountsCache, RankMapCache},
         rpc_health::*,
+        rpc_subscriptions::RpcSubscriptions,
     },
     agave_snapshots::{
         SnapshotInterval, paths as snapshot_paths,
@@ -27,7 +28,8 @@ use {
     solana_keypair::Keypair,
     solana_ledger::{
         bigtable_upload::ConfirmedBlockUploadConfig,
-        bigtable_upload_service::BigTableUploadService, blockstore::Blockstore,
+        bigtable_upload_service::BigTableUploadService,
+        blockstore::Blockstore,
         leader_schedule_cache::LeaderScheduleCache,
     },
     solana_metrics::inc_new_counter_info,
@@ -43,16 +45,21 @@ use {
         send_transaction_service::{self, SendTransactionService},
         transaction_client::{TpuClient, TpuSender, create_client, create_leader_updater},
     },
+    solana_signature::Signature,
+    solana_transaction_status::TransactionStatusMeta,
+    solana_message::v0::LoadedAddresses,
+    prost::Message,
     solana_storage_bigtable::CredentialType,
     solana_tls_utils::NotifyKeyUpdate,
     solana_validator_exit::Exit,
     std::{
+        collections::HashMap,
         net::{SocketAddr, UdpSocket},
         path::{Path, PathBuf},
         pin::Pin,
+        str::FromStr,
         sync::{
-            Arc, RwLock,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}
         },
         task::{Context, Poll},
         thread::{self, Builder, JoinHandle},
@@ -65,6 +72,7 @@ use {
         sync::CancellationToken,
         task::AbortOnDropHandle,
     },
+    xandeum_protos::response::{ResponseWrapper, TxResponse, response::{self}}
 };
 
 const FULL_SNAPSHOT_REQUEST_PATH: &str = "/snapshot.tar.bz2";
@@ -518,6 +526,8 @@ pub struct JsonRpcServiceConfig<'a> {
     pub max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
     pub prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
     pub rpc_tpu_client_args: RpcTpuClientArgs<'a>,
+    pub transaction_results: Arc<Mutex<HashMap<String, TxResponse>>>,
+    pub rpc_subscriptions: Arc<RpcSubscriptions>,
 }
 
 /// Arguments required to create a TPU client for the RPC service.
@@ -589,6 +599,8 @@ impl JsonRpcService {
             config.max_complete_and_rooted_transaction_status_slot,
             config.prioritization_fee_cache,
             runtime,
+            config.transaction_results,
+            config.rpc_subscriptions.clone(),
         )?;
         Ok(json_rpc_service)
     }
@@ -618,6 +630,8 @@ impl JsonRpcService {
         max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         runtime: Arc<TokioRuntime>,
+        transaction_results: Arc<Mutex<HashMap<String, TxResponse>>>,
+        rpc_subscriptions: Arc<RpcSubscriptions>,
     ) -> Result<Self, String> {
         info!("rpc bound to {rpc_addr:?}");
         info!("rpc configuration: {config:?}");
@@ -633,6 +647,14 @@ impl JsonRpcService {
         let largest_accounts_cache = Arc::new(RwLock::new(LargestAccountsCache::new(
             LARGEST_ACCOUNTS_CACHE_DURATION,
         )));
+
+        let transaction_results_clone = transaction_results.clone();
+        let responses: Arc<Mutex<HashMap<u64, ResponseWrapper>>> = Arc::new(Mutex::new(HashMap::new()));
+        let responses_clone = responses.clone();
+        let request_id_counter = Arc::new(AtomicU64::new(1));
+
+        let block_store_clone = blockstore.clone();
+        let bank_fork_clone = bank_forks.clone();
 
         let exit_bigtable_ledger_upload_service = Arc::new(AtomicBool::new(false));
 
@@ -689,6 +711,29 @@ impl JsonRpcService {
         let max_request_body_size = config
             .max_request_body_size
             .unwrap_or(MAX_REQUEST_BODY_SIZE);
+
+        let context = zmq::Context::new();
+        let context_clone = context.clone();
+
+        // Creating UDS sockets and binding them to send Xandeum Transactions
+        // to the dock
+        let to_dock_push_socket = {
+            let socket = context.socket(zmq::PUSH).unwrap();
+            log::info!("todock PUSH socket created successfully.");
+            let socket = Arc::new(Mutex::new(socket));
+
+            {
+                let socket_lock = socket.lock().unwrap();
+                if let Err(e) = socket_lock.bind("ipc:///var/run/xandeum/todock.sock") {
+                    log::error!("Failed to connect to todock socket: {:?}", e);
+                } else {
+                    log::info!("Connected to socket at ipc:///var/run/xandeum/todock.sock");
+                }
+            }
+
+            socket
+        };
+
         let (request_processor, receiver) = JsonRpcRequestProcessor::new(
             config,
             snapshot_config.clone(),
@@ -709,6 +754,10 @@ impl JsonRpcService {
             max_complete_and_rooted_transaction_status_slot,
             prioritization_fee_cache,
             Arc::clone(&runtime),
+            to_dock_push_socket.clone(),
+            transaction_results_clone,
+            responses_clone,
+            request_id_counter,
         );
 
         let _send_transaction_service = Arc::new(SendTransactionService::new(
@@ -721,10 +770,14 @@ impl JsonRpcService {
 
         #[cfg(test)]
         let test_request_processor = request_processor.clone();
+        
+        // Clone for the response handler before moving into server
+        let request_processor_for_responses = request_processor.clone();
 
         let ledger_path = ledger_path.to_path_buf();
 
         let (close_handle_sender, close_handle_receiver) = unbounded();
+
         let thread_hdl = Builder::new()
             .name("solJsonRpcSvc".to_string())
             .spawn(move || {
@@ -785,7 +838,159 @@ impl JsonRpcService {
             })
             .unwrap();
 
+        let rpc_sub_clone1 = rpc_subscriptions.clone();
+
+        // new dedicated thread pool to receive from dock
+        let from_dock_pool = TokioBuilder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .thread_name("solFromdockBlk")
+            .enable_all()
+            .build()
+            .expect("Fromdock pool runtime");
+
+        Builder::new()
+            .name("xandFromdockRecv".to_string())
+            .spawn(move || {
+            let _request_processor = request_processor_for_responses;
+            let socket = context_clone.socket(zmq::PULL).unwrap();
+
+            if let Err(e) = socket.bind("ipc:///var/run/xandeum/fromdock.sock") {
+                error!("Failed to bind fromdock pull socket: {:?}", e);
+                return;
+            }
+            info!("First PULL socket listener started on ipc:///var/run/xandeum/fromdock.sock");
+
+            // Use blocking receive for better performance
+            loop {
+                // Blocking receive - will wait until a message arrives
+                match socket.recv_bytes(0) {
+                    Ok(msg) => {
+                        debug!("Received message from dock");
+
+                        let transaction_results = transaction_results.clone();
+                        let rpc_sub_clone1 = rpc_sub_clone1.clone();
+                        let _block_store_clone = block_store_clone.clone();
+                        let bank_fork_clone = bank_fork_clone.clone();
+                        let responses = responses.clone();
+
+                        from_dock_pool.spawn_blocking(move || {
+                            match ResponseWrapper::decode(&msg[..]) {
+                                Ok(wrapper) => {
+                                    let response = match wrapper.response {
+                                        Some(ref resp) => resp.clone(),
+                                        None => {
+                                            error!("Received empty Response in ResponseWrapper: id={}", wrapper.id);
+                                            return;
+                                        }
+                                    };
+                                    info!("response wrapper : {:?}",response);
+                                    match response.response {
+                                        Some(response::Response::Tx(r)) => {
+                                            // Handle TxResponse (transaction logic)
+                                            let mut lock = transaction_results.lock().unwrap();
+                                            let sig = match Signature::from_str(&r.signature) {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    error!("Invalid signature format: {:?}", e);
+                                                    return;
+                                                }
+                                            };
+                                            if !lock.contains_key(&r.signature) {
+                                                debug!("Adding Result : {:?} ", r.clone());
+                                                let message = r.message.clone();
+                                                rpc_sub_clone1.notify_xandeum_result(
+                                                    sig,
+                                                    serde_json::to_value(&r).unwrap(),
+                                                );
+                                                lock.insert(r.signature.clone(), r);
+                
+                                                debug!("Adding the signature to block-store");
+                
+                                                let _status = TransactionStatusMeta {
+                                                    status: Ok(()),
+                                                    fee: 0,
+                                                    pre_balances: vec![],
+                                                    post_balances: vec![],
+                                                    inner_instructions: None,
+                                                    log_messages: Some(vec![message.clone()]),
+                                                    pre_token_balances: None,
+                                                    post_token_balances: None,
+                                                    rewards: None,
+                                                    loaded_addresses: LoadedAddresses {
+                                                        writable: vec![],
+                                                        readonly: vec![],
+                                                    },
+                                                    return_data: None,
+                                                    compute_units_consumed: None,
+                                                    cost_units:None
+                                                };
+                
+                                                let slot = bank_fork_clone.read().unwrap().root_bank().slot();
+                                                debug!("Using bank slot: {} for signature: {}", slot, sig);
+                
+                                                // if let Err(e) = block_store_clone.write_transaction_status(
+                                                //     slot,
+                                                //     sig,
+                                                //     std::iter::empty(),
+                                                //     status,0
+                
+                                                // ) {
+                                                //     error!("Failed to insert transaction status into blockstore: {:?}", e);
+                                                // } else {
+                                                //     info!("Transaction status stored in blockstore for signature: {} at slot: {}", sig, slot);
+                                                // }
+                                            } else {
+                                                debug!("Response already exists")
+                                            }
+                                        }
+                                        Some(response::Response::Metadata(_))
+                                        | Some(response::Response::Exists(_))
+                                        | Some(response::Response::ListDir(_)) => {
+                
+                                            info!(" Received Response for Request-id = {} (as u64)", wrapper.id);
+                                            let request_id = wrapper.id;
+                                            info!("Using request_id: {} for channel lookup", request_id);
+                                            
+                                            // Skip channel delivery due to async issues, directly insert into HashMap
+                                            info!("Received response for request_id: {}, storing in HashMap", request_id);
+                                            
+                                            match responses.lock() {
+                                                Ok(mut map) => {
+                                                    match map.insert(request_id, wrapper) {
+                                                        Some(_) => debug!("Overwrote existing ResponseWrapper"),
+                                                        None => info!("Inserted ResponseWrapper for request_id: {}", request_id),
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    error!("Failed to acquire lock on responses: {:?}", e);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            error!("Received empty response variant in ResponseWrapper: id={}", wrapper.id);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("Failed to decode ResponseWrapper: {:?}", e);
+                                    debug!("Raw message: {:?}", msg);
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        error!("Receive error: {:?}", e);
+                        // For errors, add a small delay to avoid busy loop
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            })
+            .expect("Failed to spawn fromdock receiver thread");
+
         let close_handle = close_handle_receiver.recv().unwrap()?;
+
         let close_handle_ = close_handle.clone();
         validator_exit
             .write()
@@ -1206,6 +1411,13 @@ mod tests {
             send_transaction_service_config.tpu_peers.clone(),
             send_transaction_service_config.leader_forward_count,
         );
+        let rpc_subscriptions = Arc::new(RpcSubscriptions::new_for_tests(
+            exit.clone(),
+            Arc::new(AtomicU64::default()),
+            bank_forks.clone(),
+            block_commitment_cache.clone(),
+            optimistically_confirmed_bank.clone(),
+        ));
         let mut rpc_service = JsonRpcService::new(
             rpc_addr,
             json_rpc_config,
@@ -1230,6 +1442,8 @@ mod tests {
             Arc::new(AtomicU64::default()),
             Some(Arc::new(PrioritizationFeeCache::default())),
             runtime,
+            Arc::new(Mutex::new(HashMap::new())),
+            rpc_subscriptions,
         )
         .expect("assume successful JsonRpcService start");
         let thread = rpc_service.thread_hdl.thread();

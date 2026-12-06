@@ -9,8 +9,8 @@ use {
         rpc_subscription_tracker::{
             AccountSubscriptionParams, BlockSubscriptionKind, BlockSubscriptionParams,
             LogsSubscriptionKind, LogsSubscriptionParams, ProgramSubscriptionParams,
-            SignatureSubscriptionParams, SubscriptionControl, SubscriptionId, SubscriptionInfo,
-            SubscriptionParams, SubscriptionsTracker,
+            SignatureSubscriptionParams, SignatureSubscriptionType, SubscriptionControl,
+            SubscriptionId, SubscriptionInfo, SubscriptionParams, SubscriptionsTracker,
         },
     },
     crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender},
@@ -116,6 +116,7 @@ pub enum NotificationEntry {
     SignaturesReceived((Slot, Vec<Signature>)),
     Subscribed(SubscriptionParams, SubscriptionId),
     Unsubscribed(SubscriptionParams, SubscriptionId),
+    XandeumResult(Signature, serde_json::Value),
 }
 
 impl std::fmt::Debug for NotificationEntry {
@@ -141,6 +142,9 @@ impl std::fmt::Debug for NotificationEntry {
             }
             NotificationEntry::Unsubscribed(params, id) => {
                 write!(f, "Unsubscribed({params:?}, {id:?})")
+            }
+            NotificationEntry::XandeumResult(signature, value) => {
+                write!(f, "XandeumResult({signature:?}, {value:?})")
             }
         }
     }
@@ -734,6 +738,7 @@ impl RpcSubscriptions {
                 notifier_ready: Some(rpc_notifier_ready.clone()),
                 ..RpcNotificationConfig::default()
             },
+            Arc::new(Mutex::new(HashMap::new())),
         );
 
         // Ensure RPC notifier is ready to receive notifications before proceeding
@@ -759,6 +764,7 @@ impl RpcSubscriptions {
         optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
         config: &PubSubConfig,
         notification_config: RpcNotificationConfig,
+        transaction_results: Arc<Mutex<HashMap<String, xandeum_protos::response::TxResponse>>>,
     ) -> Self {
         let RpcNotificationConfig {
             channel,
@@ -804,6 +810,7 @@ impl RpcSubscriptions {
                             bank_forks,
                             block_commitment_cache,
                             optimistically_confirmed_bank,
+                            transaction_results,
                         )
                     });
                 })
@@ -844,6 +851,7 @@ impl RpcSubscriptions {
             optimistically_confirmed_bank,
             &PubSubConfig::default_for_tests(),
             RpcNotificationConfig::default(),
+            Arc::new(Mutex::new(HashMap::new())),
         )
     }
 
@@ -896,6 +904,10 @@ impl RpcSubscriptions {
     pub fn notify_vote(&self, _vote_pubkey: Pubkey, _vote: VoteTransaction, _signature: Signature) {
     }
 
+    pub fn notify_xandeum_result(&self, signature: Signature, value: serde_json::Value) {
+        self.enqueue_notification(NotificationEntry::XandeumResult(signature, value));
+    }
+
     pub fn notify_roots(&self, mut rooted_slots: Vec<Slot>) {
         rooted_slots.sort_unstable();
         rooted_slots.into_iter().for_each(|root| {
@@ -930,6 +942,7 @@ impl RpcSubscriptions {
         bank_forks: Arc<RwLock<BankForks>>,
         block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
         optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
+        transaction_results: Arc<Mutex<HashMap<String, xandeum_protos::response::TxResponse>>>,
     ) {
         let mut stats = PubsubNotificationStats::default();
 
@@ -1062,7 +1075,30 @@ impl RpcSubscriptions {
                                         if let SubscriptionParams::Signature(params) =
                                             subscription.params()
                                         {
-                                            if params.enable_received_notification {
+                                            if params.subscription_type
+                                                == SignatureSubscriptionType::XandeumResult
+                                            {
+                                                let signature_str = slot_signature.to_string();
+                                                if let Some(xandeum_result) = transaction_results
+                                                    .lock()
+                                                    .unwrap()
+                                                    .get(&signature_str)
+                                                {
+                                                    let json_value = serde_json::to_value(xandeum_result)
+                                                        .unwrap_or_else(|err| {
+                                                            error!("Failed to serialize XandeumResult: {err:?}");
+                                                            serde_json::json!({ "error": "Failed to serialize result" })
+                                                        });
+                                                    notifier.notify(
+                                                        RpcResponse::from(RpcNotificationResponse {
+                                                            context: RpcNotificationContext { slot },
+                                                            value: json_value,
+                                                        }),
+                                                        subscription,
+                                                        false,
+                                                    );
+                                                }
+                                            } else if params.enable_received_notification {
                                                 stats.notify_signature_count += 1;
                                                 notifier.notify(
                                                     RpcResponse::from(RpcNotificationResponse {
@@ -1078,6 +1114,29 @@ impl RpcSubscriptions {
                                         } else {
                                             error!("invalid params type in visit_by_signature");
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        NotificationEntry::XandeumResult(signature, value) => {
+                            if let Some(subs) = subscriptions.by_signature().get(&signature) {
+                                for subscription in subs.values() {
+                                    if let SubscriptionParams::Signature(params) = subscription.params()
+                                    {
+                                        if params.subscription_type
+                                            == SignatureSubscriptionType::XandeumResult
+                                        {
+                                            notifier.notify(
+                                                RpcResponse::from(RpcNotificationResponse {
+                                                    context: RpcNotificationContext { slot: 0 },
+                                                    value: value.clone(),
+                                                }),
+                                                subscription,
+                                                false,
+                                            );
+                                        }
+                                    } else {
+                                        error!("invalid params type in visit_by_signature");
                                     }
                                 }
                             }

@@ -55,7 +55,7 @@ log = { workspace = true }
 modular-bitfield = { workspace = true }
 num_cpus = { workspace = true }
 qualifier_attr = { workspace = true, optional = true }
-rand = { workspace = true }
+rand = { workspace = true, features = ["small_rng"] }
 rayon = { workspace = true }
 semver = { workspace = true }
 seqlock = { workspace = true }

@@ -1231,6 +1231,26 @@ impl Validator {
         // Updated by Votor and shared with RPC health and block creation.
         let highest_finalized = Arc::new(RwLock::new(None));
 
+        let transaction_results: Arc<Mutex<HashMap<String, xandeum_protos::response::TxResponse>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let transaction_results_clone = transaction_results.clone();
+
+        let rpc_subscriptions = Arc::new(RpcSubscriptions::new_with_config(
+            exit.clone(),
+            max_complete_transaction_status_slot.clone(),
+            max_complete_and_rooted_transaction_status_slot.clone(),
+            blockstore.clone(),
+            bank_forks.clone(),
+            block_commitment_cache.clone(),
+            optimistically_confirmed_bank.clone(),
+            &config.pubsub_config,
+            RpcNotificationConfig {
+                channel: rpc_notification_channel,
+                ..RpcNotificationConfig::default()
+            },
+            transaction_results,
+        ));
+
         let max_slots = Arc::new(MaxSlots::default());
 
         let staked_nodes = Arc::new(RwLock::new(StakedNodes::default()));
@@ -1339,23 +1359,11 @@ impl Validator {
                     max_complete_and_rooted_transaction_status_slot.clone(),
                 prioritization_fee_cache: prioritization_fee_cache.clone(),
                 rpc_tpu_client_args,
+                transaction_results:transaction_results_clone,
+                rpc_subscriptions:rpc_subscriptions.clone()
             };
             let json_rpc_service =
                 JsonRpcService::new_with_config(rpc_svc_config).map_err(ValidatorError::Other)?;
-            let rpc_subscriptions = Arc::new(RpcSubscriptions::new_with_config(
-                exit.clone(),
-                max_complete_transaction_status_slot,
-                max_complete_and_rooted_transaction_status_slot,
-                blockstore.clone(),
-                bank_forks.clone(),
-                block_commitment_cache.clone(),
-                optimistically_confirmed_bank.clone(),
-                &config.pubsub_config,
-                RpcNotificationConfig {
-                    channel: rpc_notification_channel,
-                    ..RpcNotificationConfig::default()
-                },
-            ));
             let pubsub_service = if !config.rpc_config.full_api {
                 None
             } else {
