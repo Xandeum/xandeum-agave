@@ -3,6 +3,8 @@
 // preserve item-level lint allowances on those references.
 #![allow(deprecated)]
 
+use crate::rpc_subscription_tracker::SignatureSubscriptionType;
+
 #[cfg(test)]
 use crate::{rpc_pubsub_service, rpc_subscriptions::RpcSubscriptions};
 use {
@@ -29,8 +31,8 @@ use {
     solana_rpc_client_api::{
         config::{
             RpcAccountInfoConfig, RpcBlockSubscribeConfig, RpcBlockSubscribeFilter,
-            RpcProgramAccountsConfig, RpcSignatureSubscribeConfig, RpcTransactionLogsConfig,
-            RpcTransactionLogsFilter,
+            RpcProgramAccountsConfig, RpcSignatureSubscribeConfig,
+            RpcTransactionLogsConfig, RpcTransactionLogsFilter, RpcXandeumResultSubscribeConfig,
         },
         response::{
             Response as RpcResponse, RpcBlockUpdate, RpcKeyedAccount, RpcLogsResponse,
@@ -148,6 +150,31 @@ pub trait RpcSolPubSub {
         signature_str: String,
         config: Option<RpcSignatureSubscribeConfig>,
     );
+
+    // Get Notification When Xandeum Signature is verified
+    #[pubsub(
+        subscription = "xandeumResultNotification",
+        subscribe,
+        name = "xandeumResultSubscribe"
+    )]
+    fn xandeum_result_subscribe(
+        &self,
+        meta: Self::Metadata,
+        subscriber: Subscriber<RpcResponse<RpcSignatureResult>>,
+        signature_str: String,
+        config: Option<RpcXandeumResultSubscribeConfig>,
+    );
+
+    #[pubsub(
+        subscription = "xandeumResultNotification",
+        unsubscribe,
+        name = "xandeumResultUnsubscribe"
+    )]
+    fn xandeum_result_unsubscribe(
+        &self,
+        meta: Option<Self::Metadata>,
+        id: PubSubSubscriptionId,
+    ) -> Result<bool>;
 
     // Unsubscribe from signature notification subscription.
     #[pubsub(
@@ -330,7 +357,20 @@ mod internal {
         #[rpc(name = "signatureUnsubscribe")]
         fn signature_unsubscribe(&self, id: SubscriptionId) -> Result<bool>;
 
-        // Get notification when processing of a slot begins
+        // Get notification when signature is verified
+        // Accepts signature parameter as base-58 encoded string
+        #[rpc(name = "xandeumResultSubscribe")]
+        fn xandeum_result_subscribe(
+            &self,
+            signature_str: String,
+            config: Option<RpcXandeumResultSubscribeConfig>,
+        ) -> Result<SubscriptionId>;
+
+        // Unsubscribe from signature notification subscription.
+        #[rpc(name = "xandeumResultUnsubscribe")]
+        fn xandeum_result_unsubscribe(&self, id: SubscriptionId) -> Result<bool>;
+
+        // Get notification when slot is encountered
         #[rpc(name = "slotSubscribe")]
         fn slot_subscribe(&self) -> Result<SubscriptionId>;
 
@@ -566,11 +606,31 @@ impl RpcSolPubSubInternal for RpcSolPubSubImpl {
             signature: param::<Signature>(&signature_str, "signature")?,
             commitment: config.commitment.unwrap_or_default(),
             enable_received_notification: config.enable_received_notification.unwrap_or_default(),
+            subscription_type:SignatureSubscriptionType::Regular
         };
         self.subscribe(SubscriptionParams::Signature(params))
     }
 
     fn signature_unsubscribe(&self, id: SubscriptionId) -> Result<bool> {
+        self.unsubscribe(id)
+    }
+
+    fn xandeum_result_subscribe(
+        &self,
+        signature_str: String,
+        config: Option<RpcXandeumResultSubscribeConfig>,
+    ) -> Result<SubscriptionId> {
+        let config = config.unwrap_or_default();
+        let params = SignatureSubscriptionParams {
+            signature: param::<Signature>(&signature_str, "signature")?,
+            commitment: config.commitment.unwrap_or_default(),
+            enable_received_notification: true,
+            subscription_type: SignatureSubscriptionType::XandeumResult,
+        };
+        self.subscribe(SubscriptionParams::Signature(params))
+    }
+    
+    fn xandeum_result_unsubscribe(&self, id: SubscriptionId) -> Result<bool> {
         self.unsubscribe(id)
     }
 

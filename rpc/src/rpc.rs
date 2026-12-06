@@ -1,8 +1,16 @@
 //! The `rpc` module implements the Solana RPC interface.
+use jsonrpc_core::ErrorCode;
+
 #[cfg(feature = "dev-context-only-utils")]
 use solana_runtime::installed_scheduler_pool::{
     BankWithScheduler, InstalledSchedulerPool, SchedulingContext,
 };
+use std::sync::Mutex;
+use xandeum_protos::{
+    response::{ResponseWrapper, TxResponse},
+    types::{Opcode, Request},
+};
+use zmq::Socket;
 use {
     crate::{
         filter::filter_allows,
@@ -119,7 +127,7 @@ use {
             Arc, RwLock,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     },
     tokio::runtime::Runtime,
 };
@@ -148,6 +156,7 @@ pub const MAX_REQUEST_BODY_SIZE: usize = 50 * (1 << 10); // 50kB
 pub const PERFORMANCE_SAMPLES_LIMIT: usize = 720;
 pub(crate) const RANK_MAP_CACHE_CAPACITY: NonZeroUsize =
     NonZeroUsize::new(MAX_LEADER_SCHEDULE_STAKES as usize).unwrap();
+pub const XAND_SHIELD_PROGRAM_ID: &str = "xSHLJPXU8QW3A9kGiRoL94bksJ7ZZPY4dUwJPAT8CVK";
 
 fn new_response<T>(bank: &Bank, value: T) -> RpcResponse<T> {
     RpcResponse {
@@ -295,8 +304,75 @@ pub struct JsonRpcRequestProcessor {
     max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
     prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
     runtime: Arc<Runtime>,
+    to_dock_push_socket: Arc<Mutex<Socket>>,
+    transaction_results: Arc<Mutex<HashMap<String, TxResponse>>>,
+    responses: Arc<Mutex<HashMap<u64, ResponseWrapper>>>,
+    request_id_counter: Arc<AtomicU64>,
+    // Use oneshot channels for precise response delivery (keeping for compatibility)
+    pub response_channels: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<ResponseWrapper>>>>,
+    // Performance metrics
+    pub metrics: Arc<RpcMetrics>,
 }
 impl Metadata for JsonRpcRequestProcessor {}
+
+#[derive(Default)]
+pub struct RpcMetrics {
+    pub total_requests: AtomicU64,
+    pub successful_requests: AtomicU64,
+    pub timeout_requests: AtomicU64,
+    pub failed_sends: AtomicU64,
+    pub active_requests: AtomicU64,
+    pub response_times: Mutex<Vec<Duration>>,
+}
+
+impl RpcMetrics {
+    pub fn record_request(&self) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_success(&self, duration: Duration) {
+        self.successful_requests.fetch_add(1, Ordering::Relaxed);
+        self.active_requests.fetch_sub(1, Ordering::Relaxed);
+
+        let mut times = self.response_times.lock().unwrap();
+        times.push(duration);
+        // Keep only last 1000 response times
+        if times.len() > 1000 {
+            times.remove(0);
+        }
+    }
+
+    pub fn record_timeout(&self) {
+        self.timeout_requests.fetch_add(1, Ordering::Relaxed);
+        self.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn record_send_failure(&self) {
+        self.failed_sends.fetch_add(1, Ordering::Relaxed);
+        self.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn get_stats(&self) -> String {
+        let times = self.response_times.lock().unwrap();
+        let avg_time = if !times.is_empty() {
+            let sum: Duration = times.iter().sum();
+            sum / times.len() as u32
+        } else {
+            Duration::from_millis(0)
+        };
+
+        format!(
+            "RPC Stats - Total: {}, Success: {}, Timeout: {}, Failed: {}, Active: {}, Avg Response: {:?}",
+            self.total_requests.load(Ordering::Relaxed),
+            self.successful_requests.load(Ordering::Relaxed),
+            self.timeout_requests.load(Ordering::Relaxed),
+            self.failed_sends.load(Ordering::Relaxed),
+            self.active_requests.load(Ordering::Relaxed),
+            avg_time
+        )
+    }
+}
 
 impl JsonRpcRequestProcessor {
     pub fn clone_without_bigtable(&self) -> JsonRpcRequestProcessor {
@@ -461,6 +537,10 @@ impl JsonRpcRequestProcessor {
         max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         runtime: Arc<Runtime>,
+        to_dock_push_socket: Arc<Mutex<Socket>>,
+        transaction_results: Arc<Mutex<HashMap<String, TxResponse>>>,
+        responses: Arc<Mutex<HashMap<u64, ResponseWrapper>>>,
+        request_id_counter: Arc<AtomicU64>,
     ) -> (Self, Receiver<TransactionInfo>) {
         let (transaction_sender, transaction_receiver) = unbounded();
         (
@@ -485,6 +565,12 @@ impl JsonRpcRequestProcessor {
                 max_complete_and_rooted_transaction_status_slot,
                 prioritization_fee_cache,
                 runtime,
+                to_dock_push_socket,
+                transaction_results,
+                responses,
+                request_id_counter,
+                response_channels: Arc::new(Mutex::new(HashMap::new())),
+                metrics: Arc::new(RpcMetrics::default()),
             },
             transaction_receiver,
         )
@@ -571,6 +657,14 @@ impl JsonRpcRequestProcessor {
             max_complete_and_rooted_transaction_status_slot: Arc::new(AtomicU64::default()),
             prioritization_fee_cache: Some(Arc::new(PrioritizationFeeCache::default())),
             runtime,
+            to_dock_push_socket: Arc::new(Mutex::new(
+                zmq::Context::new().socket(zmq::PUSH).unwrap(),
+            )),
+            transaction_results: Arc::new(Mutex::new(HashMap::new())),
+            responses: Arc::new(Mutex::new(HashMap::new())),
+            request_id_counter: Arc::new(AtomicU64::new(0)),
+            response_channels: Arc::new(Mutex::new(HashMap::new())),
+            metrics: Arc::new(RpcMetrics::default()),
         }
     }
 
@@ -2720,6 +2814,519 @@ impl JsonRpcRequestProcessor {
             })
             .collect())
     }
+
+    // Helper function for polling responses
+    async fn poll_for_response(
+        &self,
+        request_id: u64,
+        start_time: Instant,
+        timeout_secs: u64,
+    ) -> Result<ResponseWrapper> {
+        let timeout = Instant::now() + Duration::from_secs(timeout_secs);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+        let mut poll_count = 0;
+
+        loop {
+            poll_count += 1;
+
+            // Check if response has arrived
+            if let Some(response) = self.responses.lock().unwrap().remove(&request_id) {
+                let elapsed = start_time.elapsed();
+                info!(
+                    "Found response for request_id: {} in {:?} after {} polls",
+                    request_id, elapsed, poll_count
+                );
+                self.metrics.record_success(elapsed);
+                return Ok(response);
+            }
+
+            // Check timeout
+            if Instant::now() > timeout {
+                error!(
+                    "Timeout waiting for response for request_id: {} after {} polls",
+                    request_id, poll_count
+                );
+                self.metrics.record_timeout();
+                return Err(Error {
+                    code: ErrorCode::InternalError,
+                    message: format!("Timeout waiting for dock response (id: {})", request_id),
+                    data: None,
+                });
+            }
+
+            // Log every 100 polls
+            if poll_count % 100 == 0 {
+                debug!(
+                    "Still polling for request_id: {}, poll count: {}",
+                    request_id, poll_count
+                );
+            }
+
+            // Sleep briefly before next poll
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    pub fn get_xandeum_result(&self, signature: String) -> Result<TxResponse> {
+        info!("Processing getXandeumResult for signature: {}", signature);
+
+        // Use a read-write pattern to minimize lock time
+        let result = {
+            let results = self.transaction_results.lock().unwrap();
+            results.get(&signature).cloned()
+        };
+
+        match result {
+            Some(tx_result) => {
+                info!("Found transaction result for signature: {}", signature);
+                Ok(tx_result)
+            }
+            None => {
+                // If not found immediately, wait a short time for pending transactions
+                std::thread::sleep(std::time::Duration::from_millis(50));
+
+                let results = self.transaction_results.lock().unwrap();
+                match results.get(&signature) {
+                    Some(tx_result) => {
+                        info!(
+                            "Found transaction result for signature: {} (after delay)",
+                            signature
+                        );
+                        Ok(tx_result.clone())
+                    }
+                    None => {
+                        error!(
+                            "Transaction result not found for signature: {}. Cache size: {}",
+                            signature,
+                            results.len()
+                        );
+                        Err(Error {
+                            code: ErrorCode::InvalidParams,
+                            message: format!(
+                                "Transaction result not found for signature: {}",
+                                signature
+                            ),
+                            data: None,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn get_metadata(&self, param_str: String) -> Result<ResponseWrapper> {
+        info!("Processing getMetadata for path: {}", param_str);
+
+        // Check if we're in async context
+        let in_runtime = tokio::runtime::Handle::try_current().is_ok();
+        info!("In tokio runtime: {}", in_runtime);
+
+        let start_time = Instant::now();
+        self.metrics.record_request();
+
+        // Log metrics periodically
+        if self.metrics.total_requests.load(Ordering::Relaxed) % 100 == 0 {
+            info!("{}", self.metrics.get_stats());
+        }
+
+        let request_id = self.request_id_counter.fetch_add(1, Ordering::SeqCst);
+        info!(
+            "Generated request_id: {} (as u64) for get_metadata",
+            request_id
+        );
+
+        info!(
+            "Creating request for getMetadata with request_id: {} for path: {}",
+            request_id, param_str
+        );
+
+        let request = Request {
+            op: Opcode::GetMetadata as i32,
+            pubkey: Vec::new(),
+            data: {
+                let mut data = Vec::new();
+                data.extend_from_slice(&request_id.to_be_bytes());
+                data.extend_from_slice(param_str.as_bytes());
+                info!("Request data length: {} bytes", data.len());
+                data
+            },
+            signature: String::new(),
+        };
+
+        let request_bytes = match bincode::serialize(&request) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(Error::internal_error());
+            }
+        };
+
+        // Send request with retries
+        const MAX_SEND_ATTEMPTS: u32 = 3;
+        let mut sent = false;
+
+        for attempt in 0..MAX_SEND_ATTEMPTS {
+            let send_result = {
+                // Acquire lock, send, and immediately drop the lock before await
+                let socket = self.to_dock_push_socket.lock().unwrap();
+                socket.send(&request_bytes, zmq::DONTWAIT)
+            };
+
+            match send_result {
+                Ok(()) => {
+                    info!(
+                        "Request {} sent successfully (attempt {})",
+                        request_id,
+                        attempt + 1
+                    );
+                    sent = true;
+                    break;
+                }
+                Err(zmq::Error::EAGAIN) => {
+                    if attempt < MAX_SEND_ATTEMPTS - 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to send to dock: {:?}", e);
+                    break;
+                }
+            }
+        }
+
+        info!(
+            "Send loop completed for request_id: {}, sent: {}",
+            request_id, sent
+        );
+
+        if !sent {
+            self.metrics.record_send_failure();
+            return Err(Error {
+                code: ErrorCode::InternalError,
+                message: "Failed to send request to dock".to_string(),
+                data: None,
+            });
+        }
+
+        // Use simple polling instead of channels
+        info!(
+            "Starting to poll for response for request_id: {}",
+            request_id
+        );
+        self.poll_for_response(request_id, start_time, 30).await
+    }
+
+    pub async fn is_exist(&self, param_str: String) -> Result<ResponseWrapper> {
+        info!("Processing isExist for path: {}", param_str);
+        let start_time = Instant::now();
+        self.metrics.record_request();
+
+        let request_id = self.request_id_counter.fetch_add(1, Ordering::SeqCst);
+        info!("Generated request_id: {} for is_exist", request_id);
+
+        let request = Request {
+            op: Opcode::Exists as i32,
+            pubkey: Vec::new(),
+            data: {
+                let mut data = Vec::new();
+                data.extend_from_slice(&request_id.to_be_bytes());
+                data.extend_from_slice(param_str.as_bytes());
+                data
+            },
+            signature: String::new(),
+        };
+
+        let request_bytes = match bincode::serialize(&request) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(Error::internal_error());
+            }
+        };
+
+        // Send request with retries
+        const MAX_SEND_ATTEMPTS: u32 = 3;
+        let mut sent = false;
+
+        for attempt in 0..MAX_SEND_ATTEMPTS {
+            let send_result = {
+                // Acquire lock, send, and immediately drop the lock before await
+                let socket = self.to_dock_push_socket.lock().unwrap();
+                socket.send(&request_bytes, zmq::DONTWAIT)
+            };
+
+            match send_result {
+                Ok(()) => {
+                    log::debug!(
+                        "Request {} sent successfully (attempt {})",
+                        request_id,
+                        attempt + 1
+                    );
+                    sent = true;
+                    break;
+                }
+                Err(zmq::Error::EAGAIN) => {
+                    if attempt < MAX_SEND_ATTEMPTS - 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    log::error!("Failed to send to dock: {:?}", e);
+                    break;
+                }
+            }
+        }
+
+        if !sent {
+            self.metrics.record_send_failure();
+            return Err(Error {
+                code: ErrorCode::InternalError,
+                message: "Failed to send request to dock".to_string(),
+                data: None,
+            });
+        }
+
+        // Use polling instead of channels
+        info!(
+            "Starting to poll for response for request_id: {}",
+            request_id
+        );
+        self.poll_for_response(request_id, start_time, 30).await
+    }
+
+    pub async fn list_dirs(&self, param_str: String) -> Result<ResponseWrapper> {
+        info!("Processing listDirs for path: {}", param_str);
+        let start_time = Instant::now();
+        self.metrics.record_request();
+
+        let request_id = self.request_id_counter.fetch_add(1, Ordering::SeqCst);
+        info!("Generated request_id: {} for list_dirs", request_id);
+
+        let request = Request {
+            op: Opcode::ListDirs as i32,
+            pubkey: Vec::new(),
+            data: {
+                let mut data = Vec::new();
+                data.extend_from_slice(&request_id.to_be_bytes());
+                data.extend_from_slice(param_str.as_bytes());
+                data
+            },
+            signature: String::new(),
+        };
+
+        let request_bytes = match bincode::serialize(&request) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(Error::internal_error());
+            }
+        };
+
+        // Send request with retries
+        const MAX_SEND_ATTEMPTS: u32 = 3;
+        let mut sent = false;
+
+        for attempt in 0..MAX_SEND_ATTEMPTS {
+            let send_result = {
+                // Acquire lock, send, and immediately drop the lock before await
+                let socket = self.to_dock_push_socket.lock().unwrap();
+                socket.send(&request_bytes, zmq::DONTWAIT)
+            };
+
+            match send_result {
+                Ok(()) => {
+                    log::debug!(
+                        "Request {} sent successfully (attempt {})",
+                        request_id,
+                        attempt + 1
+                    );
+                    sent = true;
+                    break;
+                }
+                Err(zmq::Error::EAGAIN) => {
+                    if attempt < MAX_SEND_ATTEMPTS - 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    log::error!("Failed to send to dock: {:?}", e);
+                    break;
+                }
+            }
+        }
+
+        if !sent {
+            self.metrics.record_send_failure();
+            return Err(Error {
+                code: ErrorCode::InternalError,
+                message: "Failed to send request to dock".to_string(),
+                data: None,
+            });
+        }
+
+        // Use polling instead of channels
+        info!(
+            "Starting to poll for response for request_id: {}",
+            request_id
+        );
+        self.poll_for_response(request_id, start_time, 30).await
+    }
+
+    pub async fn list_dirs_owner(&self, param_str: String) -> Result<ResponseWrapper> {
+        info!("Processing listDirsOwner for path: {}", param_str);
+        let start_time = Instant::now();
+        self.metrics.record_request();
+
+        let request_id = self.request_id_counter.fetch_add(1, Ordering::SeqCst);
+        info!("Generated request_id: {} for list_dirs_owner", request_id);
+
+        let request = Request {
+            op: Opcode::ListDirsOwner as i32,
+            pubkey: Vec::new(),
+            data: {
+                let mut data = Vec::new();
+                data.extend_from_slice(&request_id.to_be_bytes());
+                data.extend_from_slice(param_str.as_bytes());
+                data
+            },
+            signature: String::new(),
+        };
+
+        let request_bytes = match bincode::serialize(&request) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(Error::internal_error());
+            }
+        };
+
+        // Send request with retries
+        const MAX_SEND_ATTEMPTS: u32 = 3;
+        let mut sent = false;
+
+        for attempt in 0..MAX_SEND_ATTEMPTS {
+            let send_result = {
+                // Acquire lock, send, and immediately drop the lock before await
+                let socket = self.to_dock_push_socket.lock().unwrap();
+                socket.send(&request_bytes, zmq::DONTWAIT)
+            };
+
+            match send_result {
+                Ok(()) => {
+                    log::debug!(
+                        "Request {} sent successfully (attempt {})",
+                        request_id,
+                        attempt + 1
+                    );
+                    sent = true;
+                    break;
+                }
+                Err(zmq::Error::EAGAIN) => {
+                    if attempt < MAX_SEND_ATTEMPTS - 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    log::error!("Failed to send to dock: {:?}", e);
+                    break;
+                }
+            }
+        }
+
+        if !sent {
+            self.metrics.record_send_failure();
+            return Err(Error {
+                code: ErrorCode::InternalError,
+                message: "Failed to send request to dock".to_string(),
+                data: None,
+            });
+        }
+
+        // Use polling instead of channels
+        info!(
+            "Starting to poll for response for request_id: {}",
+            request_id
+        );
+        self.poll_for_response(request_id, start_time, 30).await
+    }
+
+    pub async fn find(&self, param_str: String) -> Result<ResponseWrapper> {
+        info!("Processing find for path: {}", param_str);
+        let start_time = Instant::now();
+        self.metrics.record_request();
+
+        let request_id = self.request_id_counter.fetch_add(1, Ordering::SeqCst);
+        info!("Generated request_id: {} for find", request_id);
+
+        let request = Request {
+            op: Opcode::Find as i32,
+            pubkey: Vec::new(),
+            data: {
+                let mut data = Vec::new();
+                data.extend_from_slice(&request_id.to_be_bytes());
+                data.extend_from_slice(param_str.as_bytes());
+                data
+            },
+            signature: String::new(),
+        };
+
+        let request_bytes = match bincode::serialize(&request) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(Error::internal_error());
+            }
+        };
+
+        // Send request with retries
+        const MAX_SEND_ATTEMPTS: u32 = 3;
+        let mut sent = false;
+
+        for attempt in 0..MAX_SEND_ATTEMPTS {
+            let send_result = {
+                // Acquire lock, send, and immediately drop the lock before await
+                let socket = self.to_dock_push_socket.lock().unwrap();
+                socket.send(&request_bytes, zmq::DONTWAIT)
+            };
+
+            match send_result {
+                Ok(()) => {
+                    log::debug!(
+                        "Request {} sent successfully (attempt {})",
+                        request_id,
+                        attempt + 1
+                    );
+                    sent = true;
+                    break;
+                }
+                Err(zmq::Error::EAGAIN) => {
+                    if attempt < MAX_SEND_ATTEMPTS - 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    log::error!("Failed to send to dock: {:?}", e);
+                    break;
+                }
+            }
+        }
+
+        if !sent {
+            self.metrics.record_send_failure();
+            return Err(Error {
+                code: ErrorCode::InternalError,
+                message: "Failed to send request to dock".to_string(),
+                data: None,
+            });
+        }
+
+        // Use polling instead of channels
+        info!(
+            "Starting to poll for response for request_id: {}",
+            request_id
+        );
+        self.poll_for_response(request_id, start_time, 30).await
+    }
 }
 
 pub(crate) fn optimize_filters(filters: &mut [RpcFilterType]) {
@@ -3127,6 +3734,35 @@ pub mod rpc_minimal {
             options: Option<RpcLeaderScheduleConfigWrapper>,
             config: Option<RpcLeaderScheduleConfig>,
         ) -> Result<Option<RpcLeaderSchedule>>;
+
+        #[rpc(meta, name = "getXandeumResult")]
+        fn get_xandeum_result(&self, meta: Self::Metadata, params: String) -> Result<TxResponse>;
+        #[rpc(meta, name = "getMetadata")]
+        fn get_metadata(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "isExist")]
+        fn is_exist(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "listDirs")]
+        fn list_dirs(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "listDirsOwner")]
+        fn list_dirs_owner(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "find")]
+        fn find(&self, meta: Self::Metadata, params: String) -> BoxFuture<Result<ResponseWrapper>>;
     }
 
     pub struct MinimalImpl;
@@ -3354,6 +3990,55 @@ pub mod rpc_minimal {
             }
 
             Ok(schedule_by_identity)
+        }
+
+        fn get_xandeum_result(&self, meta: Self::Metadata, params: String) -> Result<TxResponse> {
+            let h = meta.get_xandeum_result(params)?;
+            Ok(h)
+        }
+
+        fn get_metadata(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move {
+                info!("MinimalImpl::get_metadata called with params: {}", params);
+                let result = meta.get_metadata(params).await;
+                match &result {
+                    Ok(_) => info!("MinimalImpl::get_metadata returning Ok"),
+                    Err(e) => error!("MinimalImpl::get_metadata returning error: {:?}", e),
+                }
+                result
+            })
+        }
+
+        fn is_exist(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.is_exist(params).await })
+        }
+
+        fn list_dirs(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.list_dirs(params).await })
+        }
+
+        fn list_dirs_owner(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.list_dirs_owner(params).await })
+        }
+
+        fn find(&self, meta: Self::Metadata, params: String) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.find(params).await })
         }
     }
 }
@@ -4006,6 +4691,35 @@ pub mod rpc_full {
             meta: Self::Metadata,
             pubkey_strs: Option<Vec<String>>,
         ) -> Result<Vec<RpcPrioritizationFee>>;
+
+        #[rpc(meta, name = "getXandeumResult")]
+        fn get_xandeum_result(&self, meta: Self::Metadata, params: String) -> Result<TxResponse>;
+        #[rpc(meta, name = "getMetadata")]
+        fn get_metadata(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "isExist")]
+        fn is_exist(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "listDirs")]
+        fn list_dirs(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "listDirsOwner")]
+        fn list_dirs_owner(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>>;
+        #[rpc(meta, name = "find")]
+        fn find(&self, meta: Self::Metadata, params: String) -> BoxFuture<Result<ResponseWrapper>>;
     }
 
     pub struct FullImpl;
@@ -4197,6 +4911,8 @@ pub mod rpc_full {
             config: Option<RpcSendTransactionConfig>,
         ) -> Result<String> {
             debug!("send_transaction rpc request received");
+            debug!("ttttttttttttttttttttttttttttttttttttt");
+
             let RpcSendTransactionConfig {
                 skip_preflight,
                 preflight_commitment,
@@ -4323,8 +5039,14 @@ pub mod rpc_full {
                 }
             }
 
-            _send_transaction(
-                meta,
+            // Forward Xandeum storage transactions to the local dock over ZMQ.
+            // 4.5 resolves a transaction view here; the dock protocol still
+            // speaks the bincode/wincode VersionedTransaction the 3.x hook sent.
+            forward_xandeum_transaction(&meta, &wire_transaction, preflight_bank);
+
+
+            let res = _send_transaction(
+                meta.clone(),
                 message_hash,
                 signature,
                 blockhash,
@@ -4332,7 +5054,9 @@ pub mod rpc_full {
                 last_valid_block_height,
                 durable_nonce_info,
                 max_retries,
-            )
+            );
+            info!("resssssss : {:?}", res);
+            res
         }
 
         fn simulate_transaction(
@@ -4708,6 +5432,48 @@ pub mod rpc_full {
                 .collect::<Result<Vec<_>>>()?;
             meta.get_recent_prioritization_fees(pubkeys)
         }
+
+        fn get_xandeum_result(&self, meta: Self::Metadata, params: String) -> Result<TxResponse> {
+            let h = meta.get_xandeum_result(params)?;
+            Ok(h)
+        }
+
+        fn get_metadata(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            info!("Received GetMetadata with params : {:?}", params);
+            Box::pin(async move { meta.get_metadata(params).await })
+        }
+
+        fn is_exist(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.is_exist(params).await })
+        }
+
+        fn list_dirs(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.list_dirs(params).await })
+        }
+
+        fn list_dirs_owner(
+            &self,
+            meta: Self::Metadata,
+            params: String,
+        ) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.list_dirs_owner(params).await })
+        }
+
+        fn find(&self, meta: Self::Metadata, params: String) -> BoxFuture<Result<ResponseWrapper>> {
+            Box::pin(async move { meta.find(params).await })
+        }
     }
 }
 
@@ -4733,6 +5499,132 @@ const MAX_BASE64_LEGACY_SIZE: usize = 1644; // ceil(1232 / 3) * 4
 // Comparing the first two chars against "gQ" detects V1+ before decoding.
 // Revisit before V3 which will break this shortcut
 const V1_BASE64_PREFIX_LOWER_BOUND: &[u8] = b"gQ";
+
+
+fn forward_xandeum_transaction(
+    meta: &JsonRpcRequestProcessor,
+    wire_transaction: &[u8],
+    preflight_bank: &Bank,
+) {
+    use solana_message::{VersionedMessage, compiled_instruction::CompiledInstruction};
+    use solana_transaction::versioned::VersionedTransaction;
+
+    let Ok(unsanitized_tx) = wincode::deserialize::<VersionedTransaction>(wire_transaction) else {
+        log::error!("Failed to deserialize transaction for dock forwarding");
+        return;
+    };
+    let xand_shield_pubkey =
+        Pubkey::from_str(XAND_SHIELD_PROGRAM_ID).expect("Invalid XAND_SHIELD_PROGRAM_ID");
+    let message = &unsanitized_tx.message;
+    let (account_keys, instructions, num_required_signatures): (
+        &[Pubkey],
+        &[CompiledInstruction],
+        u8,
+    ) = match message {
+        VersionedMessage::Legacy(legacy) => (
+            &legacy.account_keys,
+            &legacy.instructions,
+            legacy.header.num_required_signatures,
+        ),
+        VersionedMessage::V0(v0) => (
+            &v0.account_keys,
+            &v0.instructions,
+            v0.header.num_required_signatures,
+        ),
+        VersionedMessage::V1(v1) => (
+            &v1.account_keys,
+            &v1.instructions,
+            v1.header.num_required_signatures,
+        ),
+    };
+    let Some(xand_shield_pos) = account_keys.iter().position(|key| key == &xand_shield_pubkey)
+    else {
+        return;
+    };
+    info!("Xandeum transaction detected");
+    let xand_instructions: Vec<_> = instructions
+        .iter()
+        .filter(|ix| ix.program_id_index as usize == xand_shield_pos)
+        .collect();
+    if xand_instructions.is_empty() {
+        info!("No Xandeum tx detected");
+        return;
+    }
+    let poke_instructions: Vec<_> = xand_instructions
+        .iter()
+        .copied()
+        .filter(|ix| ix.data.first() == Some(&0) && ix.data.get(1).map(|&op| op == 4).unwrap_or(false))
+        .collect();
+    let tx_hash = unsanitized_tx
+        .signatures
+        .first()
+        .map(|sig| sig.to_string())
+        .unwrap_or_else(|| "no-signature".to_string());
+
+    if !poke_instructions.is_empty() {
+        debug!("Found X Instruction with Poke opcode");
+        for ix in poke_instructions {
+            let signers: Vec<&Pubkey> = ix
+                .accounts
+                .iter()
+                .filter_map(|&index| {
+                    let index = index as usize;
+                    if index < num_required_signatures as usize {
+                        account_keys.get(index)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if signers.len() != 1 {
+                log::error!("Poke instruction must have exactly 1 signer, skipping");
+                continue;
+            }
+            let Some(&pda_index) = ix.accounts.get(2) else {
+                log::error!("Poke instruction is missing the PDA account, skipping");
+                continue;
+            };
+            let Some(pda) = account_keys.get(pda_index as usize) else {
+                log::error!("Poke PDA index out of range, skipping");
+                continue;
+            };
+            let Some(account) = preflight_bank.get_account(pda) else {
+                log::error!("PDA account {pda} not found, skipping");
+                continue;
+            };
+            let mut request_data = ix.data[2..].to_vec();
+            request_data.extend_from_slice(account.data());
+            let req = Request {
+                op: Opcode::Poke as i32,
+                pubkey: signers[0].to_bytes().to_vec(),
+                data: request_data,
+                signature: tx_hash.clone(),
+            };
+            info!("Sending request to docks : {req:?}");
+            match bincode::serialize(&req) {
+                Ok(req_bytes) => send_to_dock(meta, req_bytes),
+                Err(err) => log::error!("Failed to serialize request: {err:?}"),
+            }
+        }
+    } else {
+        debug!("Found X Instruction without Poke opcode");
+        match bincode::serialize(&unsanitized_tx) {
+            Ok(tx_bytes) => send_to_dock(meta, tx_bytes),
+            Err(err) => log::error!("Failed to serialize transaction: {err:?}"),
+        }
+    }
+}
+
+fn send_to_dock(meta: &JsonRpcRequestProcessor, bytes: Vec<u8>) {
+    match meta.to_dock_push_socket.lock() {
+        Ok(socket) => match socket.send(bytes, zmq::DONTWAIT) {
+            Ok(()) => log::debug!("Request sent to docks successfully."),
+            Err(zmq::Error::EAGAIN) => log::info!("No Receiver, Skipping"),
+            Err(err) => log::error!("Failed to send request to docks: {err:?}"),
+        },
+        Err(err) => log::error!("Failed to lock todock socket: {err:?}"),
+    }
+}
 
 fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<Vec<u8>> {
     let (wire_output, max_raw_size) = match encoding {
@@ -5285,6 +6177,10 @@ pub mod tests {
                 max_complete_and_rooted_transaction_status_slot.clone(),
                 prioritization_fee_cache,
                 service_runtime(rpc_threads, rpc_blocking_threads, rpc_niceness_adj),
+                Arc::new(Mutex::new(zmq::Context::new().socket(zmq::PUSH).unwrap())),
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(AtomicU64::new(0)),
             )
             .0;
 
@@ -8104,6 +9000,10 @@ pub mod tests {
             Arc::new(AtomicU64::default()),
             Some(Arc::new(PrioritizationFeeCache::default())),
             runtime.clone(),
+            Arc::new(Mutex::new(zmq::Context::new().socket(zmq::PUSH).unwrap())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(0)),
         );
 
         let (tpu_sender, _client) =
@@ -8428,6 +9328,10 @@ pub mod tests {
             Arc::new(AtomicU64::default()),
             Some(Arc::new(PrioritizationFeeCache::default())),
             runtime,
+            Arc::new(Mutex::new(zmq::Context::new().socket(zmq::PUSH).unwrap())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(0)),
         );
 
         SendTransactionService::new(
@@ -10502,6 +11406,10 @@ pub mod tests {
             Arc::new(AtomicU64::default()),
             prioritization_fee_cache_inner.clone(),
             service_runtime(rpc_threads, rpc_blocking_threads, rpc_niceness_adj),
+            Arc::new(Mutex::new(zmq::Context::new().socket(zmq::PUSH).unwrap())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(0)),
         );
 
         let mut io = MetaIoHandler::default();
