@@ -132,6 +132,35 @@ impl Bank {
         let data_len = programdata.len();
         let progradata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
         let elf = &programdata[progradata_metadata_size..];
+        self.directly_invoke_loader_deploy(
+            program_id,
+            &bpf_loader_upgradeable::id(),
+            data_len,
+            elf,
+            true,
+            true,
+        )
+    }
+
+    /// Xandeum: loader-agnostic form of directly_invoke_loader_v3_deploy.
+    /// elf is the raw ELF and data_len the size of the account holding it.
+    /// With merge_into_global_cache == false the ELF is only verified
+    /// against the current environment and the global cache is untouched.
+    /// With strict_deployment_checks == false the ELF is loaded with the
+    /// execution environment (the checks the program cache applies when it
+    /// loads an existing on-chain program) instead of the stricter
+    /// deployment environment. Needed for canonical mainnet ELFs such as
+    /// spl-memo 1.0.0 and spl-token-2022 8.0.0, which predate today's
+    /// deployment-time ELF rules.
+    pub(in crate::bank) fn directly_invoke_loader_deploy(
+        &self,
+        program_id: &Pubkey,
+        loader_id: &Pubkey,
+        data_len: usize,
+        elf: &[u8],
+        merge_into_global_cache: bool,
+        strict_deployment_checks: bool,
+    ) -> Result<(), InstructionError> {
         // Set up the two `LoadedProgramsForTxBatch` instances, as if
         // processing a new transaction batch.
         let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new_from_cache(
@@ -194,17 +223,39 @@ impl Bank {
                     InstructionError::ProgramEnvironmentSetupFailure
                 })?;
 
-            let load_program_metrics = solana_bpf_loader_program::deploy_program(
-                dummy_invoke_context.get_log_collector(),
-                dummy_invoke_context.program_cache_for_tx_batch,
-                environments.program_runtime_v1.clone(),
-                program_id,
-                &bpf_loader_upgradeable::id(),
-                data_len,
-                elf,
-                self.slot,
-            )?;
-            load_program_metrics.submit_datapoint(&mut dummy_invoke_context.timings);
+            if strict_deployment_checks {
+                let load_program_metrics = solana_bpf_loader_program::deploy_program(
+                    dummy_invoke_context.get_log_collector(),
+                    dummy_invoke_context.program_cache_for_tx_batch,
+                    environments.program_runtime_v1.clone(),
+                    program_id,
+                    loader_id,
+                    data_len,
+                    elf,
+                    self.slot,
+                )?;
+                load_program_metrics.submit_datapoint(&mut dummy_invoke_context.timings);
+            } else {
+                let mut load_program_metrics =
+                    solana_program_runtime::loaded_programs::LoadProgramMetrics::default();
+                let entry = solana_bpf_loader_program::load_program_from_bytes(
+                    None,
+                    &mut load_program_metrics,
+                    elf,
+                    loader_id,
+                    data_len,
+                    self.slot,
+                    environments.program_runtime_v1.clone(),
+                    false,
+                )?;
+                dummy_invoke_context
+                    .program_cache_for_tx_batch
+                    .store_modified_entry(*program_id, std::sync::Arc::new(entry));
+            }
+        }
+
+        if !merge_into_global_cache {
+            return Ok(());
         }
 
         // Update the program cache by merging with `programs_modified`, which

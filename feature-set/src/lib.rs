@@ -1122,8 +1122,16 @@ pub mod raise_cpi_nesting_limit_to_8 {
     solana_pubkey::declare_id!("6TkHkRmP7JZy1fdM6fg5uXn76wChQBWGokHBJzrLB3mj");
 }
 
+/// Xandeum: install the standard SPL programs (Token, Token-2022, ATA,
+/// Memo v1/v3) and both native mints at their canonical addresses.
+/// See runtime/src/bank/builtins/xandeum_spl.
+pub mod xandeum_install_spl_programs {
+    solana_pubkey::declare_id!("XSPLEvSAdbUaGJw3mNAvRUYnJfUqbu5mdVXnDUZis4D");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
+        (xandeum_install_spl_programs::id(), "Xandeum: install SPL programs and native mints"),
         (secp256k1_program_enabled::id(), "secp256k1 program"),
         (deprecate_rewards_sysvar::id(), "deprecate unused rewards sysvar"),
         (pico_inflation::id(), "pico inflation"),

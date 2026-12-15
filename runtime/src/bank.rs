@@ -5407,6 +5407,13 @@ impl Bank {
             );
         }
 
+        // Xandeum: install the SPL programs and native mints on activation.
+        if new_feature_activations.contains(&feature_set::xandeum_install_spl_programs::id()) {
+            if let Err(e) = self.install_xandeum_spl_programs() {
+                warn!("Failed to install Xandeum SPL programs: {e}");
+            }
+        }
+
         if new_feature_activations.contains(&feature_set::raise_block_limits_to_100m::id()) {
             let block_cost_limit = simd_0286_block_limits();
             let mut cost_tracker = self.write_cost_tracker().unwrap();
