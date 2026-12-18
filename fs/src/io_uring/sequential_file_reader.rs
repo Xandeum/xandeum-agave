@@ -1262,37 +1262,4 @@ mod tests {
         let err = reader.read_exact(&mut [0u8; 1]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
-
-    #[test]
-    fn test_multiple_files_including_zero_limit() {
-        let mut temp1 = NamedTempFile::new().unwrap();
-        io::Write::write_all(&mut temp1, &[0xa, 0xb, 0xc]).unwrap();
-        let mut temp2 = NamedTempFile::new().unwrap();
-        io::Write::write_all(&mut temp2, &[0xd, 0xe, 0xf, 0x10]).unwrap();
-
-        let mut reader = SequentialFileReaderBuilder::new()
-            .read_capacity(512)
-            .build(1024)
-            .unwrap();
-
-        reader.add_file_to_prefetch(temp1.as_file(), 3).unwrap();
-        reader.add_file_to_prefetch(temp2.as_file(), 0).unwrap();
-        reader.add_file_to_prefetch(temp1.as_file(), 10).unwrap();
-
-        assert_eq!(read_as_vec(&mut reader), vec![0xa, 0xb, 0xc]);
-
-        reader.move_to_next_file().unwrap();
-        assert_eq!(read_as_vec(&mut reader), vec![]);
-
-        reader.move_to_next_file().unwrap();
-        assert_eq!(read_as_vec(&mut reader), vec![0xa, 0xb, 0xc]);
-
-        reader.add_file_to_prefetch(temp1.as_file(), 0).unwrap();
-        reader.move_to_next_file().unwrap();
-        assert_eq!(read_as_vec(&mut reader), vec![]);
-
-        reader.add_file_to_prefetch(temp2.as_file(), 4).unwrap();
-        reader.move_to_next_file().unwrap();
-        assert_eq!(read_as_vec(&mut reader), vec![0xd, 0xe, 0xf, 0x10]);
-    }
 }

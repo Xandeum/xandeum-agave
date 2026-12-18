@@ -1,18 +1,11 @@
-use std::env;
 use prost_build::Config;
 
 fn main() {
     let mut config = Config::new();
 
-    config.type_attribute(
-        ".",
-        "#[derive(serde::Serialize, serde::Deserialize)]",
-    );
+    config.type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]");
 
     config.extern_path(".serde", "::serde");
-
-    // Print current directory to debug issues
-    println!("cargo:warning=Current directory: {:?}", env::current_dir().unwrap());
 
     config
         .compile_protos(

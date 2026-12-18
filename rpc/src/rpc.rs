@@ -5506,112 +5506,28 @@ fn forward_xandeum_transaction(
     wire_transaction: &[u8],
     preflight_bank: &Bank,
 ) {
-    use solana_message::{VersionedMessage, compiled_instruction::CompiledInstruction};
-    use solana_transaction::versioned::VersionedTransaction;
+    use solana_message::AddressLoader;
 
-    let Ok(unsanitized_tx) = wincode::deserialize::<VersionedTransaction>(wire_transaction) else {
+    let Some(tx) = crate::xandeum_dock::decode_versioned_transaction(wire_transaction) else {
         log::error!("Failed to deserialize transaction for dock forwarding");
         return;
     };
-    let xand_shield_pubkey =
-        Pubkey::from_str(XAND_SHIELD_PROGRAM_ID).expect("Invalid XAND_SHIELD_PROGRAM_ID");
-    let message = &unsanitized_tx.message;
-    let (account_keys, instructions, num_required_signatures): (
-        &[Pubkey],
-        &[CompiledInstruction],
-        u8,
-    ) = match message {
-        VersionedMessage::Legacy(legacy) => (
-            &legacy.account_keys,
-            &legacy.instructions,
-            legacy.header.num_required_signatures,
-        ),
-        VersionedMessage::V0(v0) => (
-            &v0.account_keys,
-            &v0.instructions,
-            v0.header.num_required_signatures,
-        ),
-        VersionedMessage::V1(v1) => (
-            &v1.account_keys,
-            &v1.instructions,
-            v1.header.num_required_signatures,
-        ),
-    };
-    let Some(xand_shield_pos) = account_keys.iter().position(|key| key == &xand_shield_pubkey)
-    else {
-        return;
-    };
-    info!("Xandeum transaction detected");
-    let xand_instructions: Vec<_> = instructions
-        .iter()
-        .filter(|ix| ix.program_id_index as usize == xand_shield_pos)
-        .collect();
-    if xand_instructions.is_empty() {
-        info!("No Xandeum tx detected");
-        return;
-    }
-    let poke_instructions: Vec<_> = xand_instructions
-        .iter()
-        .copied()
-        .filter(|ix| ix.data.first() == Some(&0) && ix.data.get(1).map(|&op| op == 4).unwrap_or(false))
-        .collect();
-    let tx_hash = unsanitized_tx
-        .signatures
-        .first()
-        .map(|sig| sig.to_string())
-        .unwrap_or_else(|| "no-signature".to_string());
-
-    if !poke_instructions.is_empty() {
-        debug!("Found X Instruction with Poke opcode");
-        for ix in poke_instructions {
-            let signers: Vec<&Pubkey> = ix
-                .accounts
-                .iter()
-                .filter_map(|&index| {
-                    let index = index as usize;
-                    if index < num_required_signatures as usize {
-                        account_keys.get(index)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if signers.len() != 1 {
-                log::error!("Poke instruction must have exactly 1 signer, skipping");
-                continue;
-            }
-            let Some(&pda_index) = ix.accounts.get(2) else {
-                log::error!("Poke instruction is missing the PDA account, skipping");
-                continue;
-            };
-            let Some(pda) = account_keys.get(pda_index as usize) else {
-                log::error!("Poke PDA index out of range, skipping");
-                continue;
-            };
-            let Some(account) = preflight_bank.get_account(pda) else {
-                log::error!("PDA account {pda} not found, skipping");
-                continue;
-            };
-            let mut request_data = ix.data[2..].to_vec();
-            request_data.extend_from_slice(account.data());
-            let req = Request {
-                op: Opcode::Poke as i32,
-                pubkey: signers[0].to_bytes().to_vec(),
-                data: request_data,
-                signature: tx_hash.clone(),
-            };
-            info!("Sending request to docks : {req:?}");
-            match bincode::serialize(&req) {
-                Ok(req_bytes) => send_to_dock(meta, req_bytes),
-                Err(err) => log::error!("Failed to serialize request: {err:?}"),
+    let loaded = crate::xandeum_dock::load_addresses_for_dock(&tx.message, |lookups| {
+        match AddressLoader::load_addresses(preflight_bank, lookups) {
+            Ok(loaded) => Some(loaded),
+            Err(err) => {
+                log::error!("Failed to resolve address lookup tables for dock forwarding: {err}");
+                None
             }
         }
-    } else {
-        debug!("Found X Instruction without Poke opcode");
-        match bincode::serialize(&unsanitized_tx) {
-            Ok(tx_bytes) => send_to_dock(meta, tx_bytes),
-            Err(err) => log::error!("Failed to serialize transaction: {err:?}"),
-        }
+    });
+    let payloads = crate::xandeum_dock::dock_payloads(&tx, loaded.as_ref(), |pda| {
+        preflight_bank
+            .get_account(pda)
+            .map(|account| account.data().to_vec())
+    });
+    for payload in payloads {
+        send_to_dock(meta, payload);
     }
 }
 
@@ -6827,7 +6743,7 @@ pub mod tests {
             "pubsub": "127.0.0.1:8900",
             "version": format!("{version}"),
             "featureSet": version.feature_set(),
-            "clientId": "Agave",
+            "clientId": format!("{}", solana_version::ClientId::this_client()),
         }, {
             "pubkey": rpc.leader_pubkey().to_string(),
             "gossip": "127.0.0.1:1235",
@@ -6842,7 +6758,7 @@ pub mod tests {
             "pubsub": "127.0.0.1:8900",
             "version": format!("{version}"),
             "featureSet": version.feature_set(),
-            "clientId": "Agave",
+            "clientId": format!("{}", solana_version::ClientId::this_client()),
         }]));
         assert_eq!(result, expected);
     }
