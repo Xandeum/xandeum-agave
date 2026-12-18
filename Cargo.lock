@@ -13736,7 +13736,7 @@ dependencies = [
 
 [[package]]
 name = "xandeum-protos"
-version = "4.5.0-rc.1"
+version = "4.5.1"
 dependencies = [
  "prost 0.14.4",
  "prost-build 0.14.4",

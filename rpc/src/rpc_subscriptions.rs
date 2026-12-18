@@ -904,6 +904,14 @@ impl RpcSubscriptions {
     pub fn notify_vote(&self, _vote_pubkey: Pubkey, _vote: VoteTransaction, _signature: Signature) {
     }
 
+    /// Publish a dock result to `xandeumResultSubscribe` subscribers.
+    ///
+    /// v4.1.2 also called `emit_standard_events`, which slept and then enqueued
+    /// synthetic `signatureSubscribe` / `logsSubscribe` notifications. Agave 4.5
+    /// no longer has those notification entries: signature and log subscribers
+    /// are fed from bank status, not from an injected commitment. Dock results
+    /// stay on `xandeumResultSubscribe` so the pubsub thread is not blocked and
+    /// clients are not told a transaction is confirmed when it never landed.
     pub fn notify_xandeum_result(&self, signature: Signature, value: serde_json::Value) {
         self.enqueue_notification(NotificationEntry::XandeumResult(signature, value));
     }
